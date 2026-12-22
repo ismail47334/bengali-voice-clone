@@ -188,36 +188,174 @@ print("total %.1fs" % (time.time() - t_all))
 print("DONE")
 '''
 
-C_CLONE = r'''#@title 5 · (optional) clone a voice — register 3–10 s reference + exact transcript
-import os, time
-# Upload your clip to /content/refs/<name>.wav (or .mp3) and edit below.
-CLONES = {
-    # "my_voice": {"audio": "/content/refs/neutral.wav",
-    #              "text": "<exact Bengali transcript of neutral.wav>", "lang": "bn"},
-}
+C_TAGS = r'''#@title 5 · Tag / emotion A\B test (optional)
+import os, gc, subprocess
+import numpy as np, soundfile as sf
 
-for name, cfg in CLONES.items():
-    t0 = time.time()
-    tts.register_voice(name, ref_audio=cfg["audio"], ref_text=cfg["text"], lang=cfg.get("lang", "bn"))
-    print("registered", name, "in %.1fs" % (time.time() - t0))
-print("clones ready:", list(CLONES))
+tts = globals().get("tts", None)
+if tts is None:
+    print("model: loading fresh (run cell 2 to reuse)")
+    tts = Maya3TTS.from_pretrained("maya-research/maya2-native", max_seats=1)
+else:
+    print("model: reused")
+
+TESTS = [
+    ("01_plain",   "সে দরজা ভেঙে বেরিয়ে এলো একা খালি হাতে।"),
+    ("02_excited", "[excited] সে দরজা ভেঙে বেরিয়ে এলো একা খালি হাতে!"),
+    ("03_sad",     "[sad] সে দরজা ভেঙে বেরিয়ে এলো একা খালি হাতে।"),
+    ("04_whisper", "[whispers] সে দরজা ভেঙে বেরিয়ে এলো একা খালি হাতে।"),
+    ("05_angry",   "[angry] সে দরজা ভেঙে বেরিয়ে এলো একা খালি হাতে!"),
+    ("06_sigh",    "[sighs] সে দরজা ভেঙে বেরিয়ে এলো একা খালি হাতে।"),
+]
+
+VOICE = "Anirban"
+files = []
+for name, text in TESTS:
+    try:
+        a = tts.generate(text, lang="bn", voice=VOICE, normalize=True)
+        a = np.asarray(a, dtype=np.float32).ravel()
+        p = os.path.join(OUT, name + ".wav")
+        sf.write(p, a, 24000)
+        rms = float(np.sqrt((a.astype(np.float64) ** 2).mean()))
+        files.append((name, len(a) / 24000.0, rms, p))
+        print("%-11s %5.2fs  rms %.4f" % (name, len(a) / 24000.0, rms))
+        del a
+        gc.collect()
+    except Exception as e:
+        print("%-11s FAILED %s: %s" % (name, type(e).__name__, str(e)[:90]))
+
+gap = np.zeros(int(0.6 * 24000), dtype=np.float32)
+parts = []
+for name, dur, rms, p in files:
+    x, _ = sf.read(p, dtype="float32")
+    parts.append(x); parts.append(gap)
+if parts:
+    cat = np.concatenate(parts)
+    w = os.path.join(OUT, "tags_all.wav")
+    sf.write(w, cat, 24000)
+    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", w,
+                    "-af", "loudnorm=I=-16:TP=-1.5:LRA=11", "-ar", "48000", "-b:a", "192k",
+                    os.path.join(OUT, "maya3_tags.mp3")], check=False)
+    print("MERGED %.1fs -> maya3_tags.mp3" % (len(cat) / 24000.0))
+print("DONE")
 '''
 
-C_RUN_CLONE = r'''#@title 6 · Generate with cloned voice (uses CLONES from cell 5, else falls back to Anirban)
-import os, json, time
+C_UPLOAD = r'''#@title 6a · Write reference clips from base64 (self-contained, no file picker)
+import base64, os
+REFS = "/content/refs"
+os.makedirs(REFS, exist_ok=True)
+
+# Filled automatically: {"neutral": "<base64 mp3>", ...}
+REFS_B64 = globals().get("REFS_B64", {})
+
+for nm, b64 in REFS_B64.items():
+    raw = base64.b64decode(b64)
+    p = os.path.join(REFS, nm + ".mp3")
+    open(p, "wb").write(raw)
+    print("wrote", p, len(raw), "bytes")
+print("refs:", sorted(os.listdir(REFS)))
+print("DONE")
+'''
+
+C_REFS = r'''#@title 6 · Reference clips -> register cloned voices
+# Put neutral / sad / angry / whisper / excited (mp3, m4a or wav) in /content/refs/
+import os, glob, subprocess
+import numpy as np, soundfile as sf
+
+REFS = "/content/refs"
+os.makedirs(REFS, exist_ok=True)
+
+# exact transcripts — MUST match what was said in each clip
+TEXTS = {
+ "neutral": "১৯৮৫ সালের শীত। সাইবেরিয়ার এক নির্জন কারাগার, যেখানে ঠান্ডা এতটাই যে শ্বাস নিলেই বাতাস বরফ হয়ে ঝরে।",
+ "sad":     "মেয়েটা ফিরে তাকাল না। শুধু একটা কথা বলল — আমাকে খুঁজো না।",
+ "angry":   "তুমি আমার সব কিছু নিয়ে নিয়েছ। এখন আমি তোমার সব কিছু জ্বালিয়ে দেব।",
+ "whisper": "দরজার ওপাশে কেউ দাঁড়িয়ে আছে... আর সে জানে, আমি এখানেই আছি।",
+ "excited": "দুনিয়ার সবচেয়ে বড় চুরিটা ঘটেছিল ঠিক এখানেই — আর কেউ জানত না!",
+}
+
+found = {}
+for f in sorted(glob.glob(os.path.join(REFS, "*"))):
+    base = os.path.splitext(os.path.basename(f))[0].lower()
+    if base in TEXTS and not f.endswith(".wav"):
+        found[base] = f
+for nm in TEXTS:
+    w = os.path.join(REFS, nm + ".wav")
+    if os.path.exists(w):
+        found[nm] = w
+print("refs found:", sorted(found))
+
+tts = globals().get("tts", None)
+if tts is None:
+    print("model: loading fresh (run cell 2 to reuse)")
+    tts = Maya3TTS.from_pretrained("maya-research/maya2-native", max_seats=1)
+else:
+    print("model: reused")
+
+CLONES = {}
+for nm, src in found.items():
+    dst = os.path.join(REFS, nm + "_24k.wav")
+    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", src,
+                    "-ac", "1", "-ar", "24000", "-af", "highpass=f=60", dst], check=False)
+    a, sr = sf.read(dst, dtype="float32")
+    rms = float(np.sqrt((a.astype(np.float64) ** 2).mean()))
+    print("REF %-8s %.2fs  rms %.4f" % (nm, len(a) / sr, rms))
+    if len(a) / sr < 2.5:
+        print("  skip: too short")
+        continue
+    try:
+        tts.register_voice(nm, ref_audio=dst, ref_text=TEXTS[nm], lang="bn")
+        CLONES[nm] = TEXTS[nm]
+        print("  REGISTERED", nm)
+    except Exception as e:
+        print("  REG FAIL %s %s: %s" % (nm, type(e).__name__, str(e)[:120]))
+print("clones ready:", list(CLONES))
+print("DONE")
+'''
+
+C_RUN_CLONE = r'''#@title 7 · Movie-explainer demo with cloned voice + emotion tags
+import os, gc, time
 import numpy as np
 
-voice_name = next(iter(CLONES), "Anirban")
-pieces, t0 = [], time.time()
-for i, text in enumerate(SCRIPT):
-    t1 = time.time()
-    audio = np.asarray(tts.generate(text, lang=LANG, voice=voice_name, normalize=NORMALIZE), dtype=np.float32)
-    print("%s line %d  %.2fs audio  %.1fs gen" % (voice_name, i, len(audio) / 24000, time.time() - t1))
-    pieces.append(audio)
-joined, wav, mp3 = join_and_export(pieces, "maya3_" + voice_name.replace(" ", "_"))
-url = upload_tmpfiles(mp3)
-print("EXPORTED %.1fs  mp3 %.2f MB" % (len(joined) / 24000, os.path.getsize(mp3) / 1e6))
-print("URL", voice_name, url)
+CLONE_VOICE = "neutral"          # which registered voice to speak with
+USE_TAGS = True                  # prepend [emotion] tags to the text
+
+CLONES = globals().get("CLONES", {})
+voice_name = CLONE_VOICE if CLONE_VOICE in CLONES else (next(iter(CLONES), "Anirban"))
+print("voice:", voice_name, "| tagged:", USE_TAGS)
+
+# (emotion, line) — emotion is applied as a tag, voice stays the cloned one
+DEMO = [
+ ("neutral", "১৯৮৫ সালের শীত। সাইবেরিয়ার এক নির্জন কারাগার, যেখানে ঠান্ডা এতটাই যে শ্বাস নিলেই বাতাস বরফ হয়ে ঝরে।"),
+ ("whisper", "কিন্তু ওই রাতে ঠিক কী ঘটেছিল, সেটা আজও কেউ জানে না।"),
+ ("excited", "আর সত্যিটা জানলে আপনার মাথা ঘুরে যাবে!"),
+ ("sad",     "কারণ যে মানুষটা বাইরে ছিল, সে আর কখনো ফিরে আসেনি।"),
+ ("angry",   "তুমি আমার সব কিছু নিয়ে নিয়েছ। এখন আমি তোমার সব কিছু জ্বালিয়ে দেব।"),
+]
+
+pieces, rows, t_all = [], [], time.time()
+for i, (emo, text) in enumerate(DEMO):
+    t0 = time.time()
+    speak = ("[%s] " % ("whispers" if emo == "whisper" else emo)) + text if USE_TAGS else text
+    try:
+        a = tts.generate(speak, lang=LANG, voice=voice_name, normalize=NORMALIZE)
+        a = np.asarray(a, dtype=np.float32).ravel()
+        pieces.append(a)
+        pieces.append(np.zeros(int(0.35 * 24000), dtype=np.float32))
+        rows.append((emo, len(a) / 24000.0, round(time.time() - t0, 1)))
+        print("line %d %-8s %.2fs audio  %.1fs gen" % (i, emo, len(a) / 24000.0, time.time() - t0))
+        del a
+        gc.collect()
+    except Exception as e:
+        print("line %d FAILED %s: %s" % (i, type(e).__name__, str(e)[:90]))
+
+if pieces:
+    cat = np.concatenate(pieces)
+    joined, wav, mp3 = join_and_export([cat], "maya3_clone_demo")
+    url = upload_tmpfiles(mp3)
+    print("MERGED %.1fs total  mp3 %.2f MB  gen %.1fs" % (
+        len(cat) / 24000.0, os.path.getsize(mp3) / 1e6, time.time() - t_all))
+    print("URL", voice_name, url)
 print("DONE")
 '''
 
@@ -255,7 +393,7 @@ nb = {
         "accelerator": "GPU",
     },
     "cells": [md(MD_TITLE), code(C_CHECK), code(C_INSTALL), code(C_LOAD), code(C_GEN),
-              code(C_RUN), code(C_CLONE), code(C_RUN_CLONE), code(C_WORDS)],
+              code(C_RUN), code(C_TAGS), code(C_UPLOAD), code(C_REFS), code(C_RUN_CLONE), code(C_WORDS)],
 }
 
 out = os.path.join(HERE, "maya3_bengali_voice_clone.ipynb")
