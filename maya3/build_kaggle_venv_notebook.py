@@ -220,7 +220,8 @@ for nm, b64 in REFS_B64.items():
     if not os.path.exists(p):
         open(p, "wb").write(base64.b64decode(b64))
 
-# on disk, so a fresh process / restarted kernel can reuse it
+# transcripts live in the kernel too, so a fresh process / restarted kernel can reuse them
+TEXTS = __TEXTS__
 json.dump({"texts": TEXTS}, open(os.path.join(STATE, "voices.json"), "w"), ensure_ascii=False)
 for nm in REFS_B64:
     print("ref %-8s %6d bytes" % (nm, os.path.getsize(os.path.join(REFS, nm + ".mp3"))))
@@ -295,10 +296,11 @@ if VOICE in TEXTS:
 
 pieces = []
 for i, (emo, text) in enumerate(DEMO):
-    tag = "whispers" if emo == "whisper" else emo
+    tag = "" if emo == "neutral" else ("whispers" if emo == "whisper" else emo)
+    prefix = ("[%s] " % tag) if tag else ""
     t0 = time.time()
     try:
-        a = np.asarray(tts.generate("[%s] %s" % (tag, text), lang="bn", voice=VOICE, normalize=True),
+        a = np.asarray(tts.generate(prefix + text, lang="bn", voice=VOICE, normalize=True),
                        dtype=np.float32).ravel()
     except Exception as e:
         print("line %d fail %s" % (i, e))
