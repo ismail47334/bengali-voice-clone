@@ -37,23 +37,56 @@ print("nvidia cuda version:", sh(["nvidia-smi"]).stdout.split("CUDA Version:")[-
 '''
 
 C_INSTALL = r'''#@title 1 · Install maya3 (torch 2.8.0+cu128, transformers 5.6.2)
-import subprocess, sys, importlib.metadata as md, os
+import subprocess, sys, importlib.metadata as md, os, glob, shutil, site, time
 
 os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
-r = subprocess.run(
-    [sys.executable, "-m", "pip", "install", "-q",
-     "maya3[server] @ git+https://github.com/MayaResearch/maya2-native",
-     "--extra-index-url", "https://download.pytorch.org/whl/cu128"],
-    capture_output=True, text=True)
-print("pip rc:", r.returncode)
-if r.returncode != 0:
-    print((r.stderr or "")[-1200:])
-for pkg in ["torch", "torchaudio", "transformers", "tokenizers", "speechbrain", "maya3"]:
+
+
+def pip(*args):
+    r = subprocess.run([sys.executable, "-m", "pip", *args], capture_output=True, text=True)
+    return r.returncode, (r.stderr or "")[-800:]
+
+
+# Colab ships torchvision/torchcodec built for its own preinstalled torch. transformers
+# imports torchvision lazily while loading MimiModel, so a mismatched build breaks the load
+# ('operator torchvision::nms does not exist' / 'partially initialized module torchvision').
+# Remove both first, then let the maya3 pins pull the matching torch 2.8 stack.
+rc, err = pip("uninstall", "-y", "-q", "torchcodec", "torchvision")
+print("uninstall rc:", rc)
+if rc:
+    print(err)
+
+sp = site.getsitepackages()[0]
+for p in glob.glob(os.path.join(sp, "torchvision*")) + glob.glob(os.path.join(sp, "torchcodec*")):
+    try:
+        shutil.rmtree(p, ignore_errors=True) if os.path.isdir(p) else os.remove(p)
+        print("  removed", os.path.basename(p))
+    except Exception:
+        pass
+
+rc, err = pip("install", "-q",
+              "maya3[server] @ git+https://github.com/MayaResearch/maya2-native",
+              "torchvision==0.23.0",
+              "--extra-index-url", "https://download.pytorch.org/whl/cu128")
+print("install rc:", rc)
+if rc:
+    print(err)
+
+for pkg in ["torch", "torchaudio", "torchvision", "transformers", "tokenizers", "speechbrain", "maya3"]:
     try:
         print(" ", pkg, md.version(pkg))
-    except Exception as e:
+    except Exception:
         print(" ", pkg, "missing")
-print("NOTE: if torch was already imported in this kernel, restart the runtime once and start again from cell 2")
+
+# a subprocess is the only trustworthy check: the live kernel keeps half-imported modules
+t0 = time.time()
+r = subprocess.run([sys.executable, "-c",
+                    "from transformers import MimiModel; print('MimiModel subprocess OK')"],
+                   capture_output=True, text=True)
+ok = (r.stdout or "").strip()
+bad = [l for l in (r.stderr or "").strip().splitlines() if l.strip()]
+print(ok or ("MimiModel subprocess FAIL :: " + (bad[-1][:220] if bad else "?")), "| %.0fs" % (time.time() - t0))
+print("next: Runtime > Restart session ONLY if a cell already imported torch/torchvision in this kernel")
 '''
 
 C_LOAD = r'''#@title 2 · Load Maya 2 Native (T4: ~9 GB peak, 1–2 min first time)
