@@ -421,21 +421,43 @@ sf.write(raw, cat, SR)
 print("RAW %.1fs (%.1f min)" % (len(cat) / SR, len(cat) / SR / 60))
 
 master = os.path.join(OUT, "narration_inception.mp3")
-cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", raw,
-       "-af", "loudnorm=I=-14:TP=-1.5:LRA=11",
-       "-ar", "44100", "-ac", "1", "-b:a", "192k", master]
-subprocess.run(cmd, check=False)
+
+def measure_lufs(path):
+    import re
+    err = subprocess.run(["ffmpeg", "-hide_banner", "-nostats", "-i", path,
+                          "-filter_complex", "ebur128=peak=true", "-f", "null", "-"],
+                         capture_output=True, text=True).stderr
+    k = err.rfind("Integrated loudness:")
+    m = re.search(r"I:\s*(-?[\d.]+)\s*LUFS", err[k:] if k >= 0 else err)
+    return float(m.group(1)) if m else None
+
+raw_lufs = measure_lufs(raw)
+print("RAW LUFS %.2f" % raw_lufs)
+# TTS speech has a very high crest factor -> plain loudnorm lands ~-16.5.
+# Gain + look-ahead limiter (iterated to hit -14.0 +/- 0.2 LUFS).
+gain = max(8.0, min(28.0, (-14.0 - raw_lufs) + 12.0))
+for step in range(5):
+    cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", raw,
+           "-af", "volume=%.2fdB,alimiter=limit=0.70:attack=4:release=100:level=false:latency=true" % gain,
+           "-ar", "44100", "-ac", "1", "-b:a", "192k", master]
+    subprocess.run(cmd, check=True)
+    got = measure_lufs(master)
+    print("MASTER try %d gain=%.2fdB -> %.2f LUFS" % (step + 1, gain, got))
+    if got is None or abs(got + 14.0) <= 0.2:
+        break
+    gain = max(0.0, min(30.0, gain + (-14.0 - got) * 4.0))
 json.dump({"voice": @@VOICE@@, "segments": timeline, "gap": GAP,
            "total": round(len(cat) / SR, 3)},
           open(os.path.join(OUT, "timings.json"), "w"), ensure_ascii=False, indent=1)
 print("MASTER %.2f MB | %s" % (os.path.getsize(master) / 1e6, master))
 print("TIMINGS /kaggle/working/out/timings.json")
 
-chk = subprocess.run(["ffmpeg", "-hide_banner", "-i", master, "-af",
+chk = subprocess.run(["ffmpeg", "-hide_banner", "-nostats", "-i", master, "-af",
                       "ebur128=peak=true", "-f", "null", "-"],
                      capture_output=True, text=True).stderr
-for ln in chk.splitlines():
-    if "I:" in ln and "LUFS" in ln:
+k = chk.rfind("Summary:")
+for ln in chk[k:].splitlines():
+    if "I:" in ln or "Peak:" in ln or "LRA:" in ln:
         print(ln.strip())
 print("MASTER_DONE")
 """
